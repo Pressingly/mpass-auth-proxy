@@ -822,36 +822,30 @@ async def _validate_corporate_id(access_token: str) -> None:
         leeway=60,
     )
 
-    username = claims.get("username", "?")
-    # Log `sub` rather than `username`: this line now reaches stdout on every
-    # login and every refresh, and `username` is the user's email address when
-    # the Cognito pool uses email as an alias attribute. `sub` is opaque, still
-    # correlates a session across services, and matches the identifier already
-    # used for the auth-code line below.
+    sub = claims.get("sub", "?")
+    corporate_id_matches = claims.get("custom:corporate_id") == SMB_CORPORATE_ID
+    # Log the opaque `sub`, never `username` (an email address when the pool uses
+    # email as an alias), and a match flag instead of the corporate ids: on a
+    # successful login the claim equals SMB_CORPORATE_ID, a deploy-config value.
     logger.info(
-        "corporate-id check: sub=%s is_corporate=%r corporate_id=%r expected=%r",
-        claims.get("sub", "?"),
+        "corporate-id check: sub=%s is_corporate=%r corporate_id_match=%s",
+        sub,
         claims.get("custom:is_corporate"),
-        claims.get("custom:corporate_id"),
-        SMB_CORPORATE_ID,
+        corporate_id_matches,
     )
 
     if claims.get("client_id") != OIDC_CLIENT_ID:
-        raise CorporateIdMismatch(f"user={username} client_id mismatch: {claims.get('client_id')}")
+        raise CorporateIdMismatch(f"sub={sub} client_id mismatch")
     if claims.get("token_use") != "access":
-        raise CorporateIdMismatch(f"user={username} token_use is not 'access': {claims.get('token_use')}")
+        raise CorporateIdMismatch(f"sub={sub} token_use is not 'access': {claims.get('token_use')}")
     if claims.get("custom:is_corporate") != "true":
         raise CorporateIdMismatch(
-            f"user={username} Individual (non-corporate) account rejected "
+            f"sub={sub} Individual (non-corporate) account rejected "
             f"(is_corporate={claims.get('custom:is_corporate')!r})",
             reason="not_corporate",
         )
-    if claims.get("custom:corporate_id") != SMB_CORPORATE_ID:
-        raise CorporateIdMismatch(
-            f"user={username} corporate_id mismatch: got {claims.get('custom:corporate_id')!r}, "
-            f"expected {SMB_CORPORATE_ID!r}",
-            reason="wrong_organization",
-        )
+    if not corporate_id_matches:
+        raise CorporateIdMismatch(f"sub={sub} corporate_id mismatch", reason="wrong_organization")
 
 
 def _portal_redirect_with_error(
