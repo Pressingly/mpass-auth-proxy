@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import time
+import traceback
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -2499,3 +2500,101 @@ class TestExtraRedirectUrisImportTime:
 
     def test_unset_starts(self):
         assert self._import_with().returncode == 0
+
+
+_POOL_ID = urlparse(_ISSUER).path.strip("/")
+
+
+def _assert_no_pool_id(text: str) -> None:
+    assert _POOL_ID not in text, text
+
+
+@pytest.fixture()
+def idp_routes(monkeypatch) -> dict:
+    """Answers real httpx requests at the transport, so httpx's own logging runs."""
+    routes: dict = {}
+
+    async def handle(self_transport, request: httpx.Request) -> httpx.Response:
+        answer = routes[str(request.url)]
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
+        return httpx.Response(status, json=body, request=request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    return routes
+
+
+class TestIdpFetchLogsOmitPoolId:
+    """The IdP's JWKS and discovery URLs embed the Cognito user pool id."""
+
+    def _seed_bridge_state(self, fake_redis: dict, state: str = "pool-id-log-state") -> str:
+        fake_redis[f"bridge_state:{state}"] = json.dumps({
+            "redirect_uri": _REDIRECT_URI,
+            "state": state,
+            "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        })
+        return state
+
+    def _callback(self, state: str):
+        return client.get(
+            "/mpass-callback?id_token=some.id.token&access_token=some.token",
+            cookies={"mpass_bridge": state},
+        )
+
+    def _error_messages(self, caplog) -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+    def test_http_client_loggers_stay_at_warning(self):
+        for name in ("httpx", "httpcore"):
+            assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING
+
+    def test_successful_jwks_fetch_logs_nothing_with_pool_id(self, idp_routes, caplog):
+        idp_routes[m.JWKS_URL] = (200, {"keys": []})
+        caplog.set_level(logging.DEBUG)
+        assert asyncio.run(m._get_jwks()) == {"keys": []}
+        assert not [r for r in caplog.records if r.name.startswith(("httpx", "httpcore"))]
+        _assert_no_pool_id(caplog.text)
+
+    def test_jwks_status_error_raises_without_url(self, idp_routes):
+        idp_routes[m.JWKS_URL] = (503, {})
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            asyncio.run(m._get_jwks())
+        assert str(raised.value) == "JWKS fetch returned HTTP 503"
+        assert raised.value.response.status_code == 503
+        assert raised.value.__context__ is None
+        assert raised.value.__cause__ is None
+        _assert_no_pool_id("".join(traceback.format_exception(raised.value)))
+
+    def test_failed_jwks_fetch_logs_error_without_pool_id(self, idp_routes, fake_redis, caplog):
+        idp_routes[m.JWKS_URL] = (503, {})
+        state = self._seed_bridge_state(fake_redis)
+        caplog.set_level(logging.DEBUG)
+        response = self._callback(state)
+        assert response.status_code == 502
+        assert (
+            "bridge_callback: JWKS fetch failed: HTTPStatusError: JWKS fetch returned HTTP 503"
+            in self._error_messages(caplog)
+        )
+        _assert_no_pool_id(caplog.text)
+
+    def test_unreachable_jwks_logs_error_without_pool_id(self, idp_routes, fake_redis, caplog):
+        idp_routes[m.JWKS_URL] = httpx.ConnectError("All connection attempts failed")
+        state = self._seed_bridge_state(fake_redis)
+        caplog.set_level(logging.DEBUG)
+        response = self._callback(state)
+        assert response.status_code == 502
+        errors = self._error_messages(caplog)
+        assert any("JWKS fetch failed: ConnectError" in message for message in errors), errors
+        _assert_no_pool_id(caplog.text)
+
+    def test_failed_discovery_on_refresh_logs_error_without_pool_id(self, idp_routes, caplog):
+        idp_routes[m.OIDC_DISCOVERY_URL] = (500, {})
+        caplog.set_level(logging.DEBUG)
+        response = client.post(
+            "/token", data={"grant_type": "refresh_token", "refresh_token": "r"},
+        )
+        assert response.status_code == 502
+        errors = self._error_messages(caplog)
+        assert any("OIDC discovery fetch returned HTTP 500" in message for message in errors), errors
+        _assert_no_pool_id(caplog.text)
