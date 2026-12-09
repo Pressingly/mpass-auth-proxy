@@ -1425,6 +1425,77 @@ class TestCorporateIdValidation:
         assert "login_error=access_denied" in response.headers["location"]
 
 
+_LOGGED_EMAIL = "alice@example.com"
+_LOGGED_SUB = "5f0c-sub-opaque"
+
+
+def _identifying_access_claims(**overrides):
+    return _cognito_access_claims(sub=_LOGGED_SUB, username=_LOGGED_EMAIL, **overrides)
+
+
+class TestCorporateIdCheckLogging:
+    """FOSS-637 / FOSS-163: the check logs sub and a match flag, never the email or a corporate id."""
+
+    def _validate(self, claims):
+        with patch.object(m, "SMB_CORPORATE_ID", _CORPORATE_ID), \
+             patch("main._get_jwks", new_callable=AsyncMock) as mock_jwks, \
+             patch("main.PyJWK.from_dict", return_value=_FakePyJWK()), \
+             patch("main.jwt.decode", return_value=claims), \
+             patch("main.jwt.get_unverified_header", return_value={"alg": "RS256", "kid": "k1"}):
+            mock_jwks.return_value = {"keys": [{"kid": "k1", "kty": "RSA"}]}
+            try:
+                asyncio.run(m._validate_corporate_id("access.token"))
+            except m.CorporateIdMismatch as exc:
+                return exc
+        return None
+
+    def _check_line(self, caplog) -> str:
+        lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("corporate-id check:")]
+        assert len(lines) == 1
+        return lines[0]
+
+    def test_success_logs_sub_and_match_flag_only(self, caplog):
+        caplog.set_level(logging.INFO, logger="main")
+        assert self._validate(_identifying_access_claims()) is None
+        line = self._check_line(caplog)
+        assert f"sub={_LOGGED_SUB}" in line
+        assert "corporate_id_match=True" in line
+        assert _CORPORATE_ID not in caplog.text
+        assert _LOGGED_EMAIL not in caplog.text
+
+    def test_wrong_organization_logs_neither_corporate_id(self, caplog):
+        caplog.set_level(logging.INFO, logger="main")
+        exc = self._validate(_identifying_access_claims(**{"custom:corporate_id": "other-corp-5678"}))
+        assert exc is not None and exc.reason == "wrong_organization"
+        assert "corporate_id_match=False" in self._check_line(caplog)
+        for text in (caplog.text, str(exc)):
+            assert _CORPORATE_ID not in text
+            assert "other-corp-5678" not in text
+
+    @pytest.mark.parametrize("overrides", [
+        {"client_id": "other-client"},
+        {"token_use": "id"},
+        {"custom:is_corporate": "false"},
+        {"custom:corporate_id": "other-corp-5678"},
+    ])
+    def test_every_mismatch_names_sub_not_email(self, overrides):
+        exc = self._validate(_identifying_access_claims(**overrides))
+        assert exc is not None
+        assert str(exc).startswith(f"sub={_LOGGED_SUB} ")
+        assert _LOGGED_EMAIL not in str(exc)
+        assert "other-client" not in str(exc)
+
+    def test_callback_warning_carries_no_email_or_corporate_id(self, fake_redis, caplog):
+        caplog.set_level(logging.INFO, logger="main")
+        claims = _identifying_access_claims(**{"custom:corporate_id": "other-corp-5678"})
+        response = TestCorporateIdValidation()._do_callback(fake_redis, claims)
+        assert "login_error=access_denied" in response.headers["location"]
+        warnings = [r.getMessage() for r in caplog.records if "corporate-id check failed" in r.getMessage()]
+        assert warnings == [f"bridge_callback: corporate-id check failed: sub={_LOGGED_SUB} corporate_id mismatch"]
+        assert _LOGGED_EMAIL not in caplog.text
+        assert _CORPORATE_ID not in caplog.text
+
+
 class TestRefreshTokenCorporateId:
     """Layer 1 — corporate-id check during token refresh."""
 
