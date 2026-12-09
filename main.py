@@ -67,6 +67,11 @@ logging.basicConfig(level=_LOG_LEVEL, handlers=[_handler])
 # WARNING-only regression this block exists to fix cannot silently return.
 logging.getLogger().setLevel(_LOG_LEVEL)
 
+# httpx logs every request URL at INFO, and the IdP's JWKS and discovery URLs
+# carry the Cognito user pool id. Their failures still reach our own loggers.
+for _http_logger_name in ("httpx", "httpcore"):
+    logging.getLogger(_http_logger_name).setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 # Emitted after basicConfig — before it, this would itself hit lastResort.
@@ -746,6 +751,25 @@ _JWKS_CACHE_TTL = timedelta(hours=1)
 _token_endpoint_cache: str | None = None
 
 
+def _without_url(exc: httpx.HTTPStatusError, label: str) -> httpx.HTTPStatusError:
+    """httpx puts the full request URL, and so the user pool id, in the message."""
+    return httpx.HTTPStatusError(
+        f"{label} fetch returned HTTP {exc.response.status_code}",
+        request=exc.request,
+        response=exc.response,
+    )
+
+
+async def _get_idp_json(url: str, label: str) -> dict:
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(url)
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise _without_url(exc, label) from None
+    return resp.json()
+
+
 async def _get_token_endpoint() -> str:
     # For Cognito, the issuer URL (cognito-idp.<region>.amazonaws.com/<pool>) is
     # NOT where /oauth2/token lives — that's on the OAuth/hosted-UI domain
@@ -753,10 +777,8 @@ async def _get_token_endpoint() -> str:
     # doc resolves this correctly across providers.
     global _token_endpoint_cache
     if _token_endpoint_cache is None:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(OIDC_DISCOVERY_URL)
-            resp.raise_for_status()
-            _token_endpoint_cache = resp.json()["token_endpoint"]
+        discovery = await _get_idp_json(OIDC_DISCOVERY_URL, "OIDC discovery")
+        _token_endpoint_cache = discovery["token_endpoint"]
         logger.info("OIDC token endpoint discovered: %s", _token_endpoint_cache)
     return _token_endpoint_cache
 
@@ -767,11 +789,8 @@ async def _get_jwks() -> dict:
     if _jwks_cache is None or (
         _jwks_fetched_at and (now - _jwks_fetched_at) > _JWKS_CACHE_TTL
     ):
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(JWKS_URL)
-            resp.raise_for_status()
-            _jwks_cache = resp.json()
-            _jwks_fetched_at = now
+        _jwks_cache = await _get_idp_json(JWKS_URL, "JWKS")
+        _jwks_fetched_at = now
     return _jwks_cache
 
 
@@ -1029,7 +1048,7 @@ async def _bridge_callback_impl(request: Request) -> Response:
         logger.warning("bridge_callback: invalid id_token: %s", exc)
         return Response(status_code=401, content="Invalid token")
     except httpx.HTTPError as exc:
-        logger.error("bridge_callback: JWKS fetch failed: %s", exc)
+        logger.error("bridge_callback: JWKS fetch failed: %s: %s", type(exc).__name__, exc)
         return Response(status_code=502, content="Unable to verify token")
 
     if not access_token:
