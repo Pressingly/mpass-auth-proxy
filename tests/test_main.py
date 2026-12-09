@@ -1424,6 +1424,16 @@ class TestCorporateIdValidation:
         assert response.status_code == 302
         assert "login_error=access_denied" in response.headers["location"]
 
+    def test_callback_warning_carries_no_email_or_corporate_id(self, fake_redis, caplog):
+        caplog.set_level(logging.INFO, logger="main")
+        claims = _identifying_access_claims(**{"custom:corporate_id": "other-corp-5678"})
+        response = self._do_callback(fake_redis, claims)
+        assert "login_error=access_denied" in response.headers["location"]
+        warnings = [r.getMessage() for r in caplog.records if "corporate-id check failed" in r.getMessage()]
+        assert warnings == [f"bridge_callback: corporate-id check failed: sub={_LOGGED_SUB} corporate_id mismatch"]
+        assert _LOGGED_EMAIL not in caplog.text
+        assert _CORPORATE_ID not in caplog.text
+
 
 _LOGGED_EMAIL = "alice@example.com"
 _LOGGED_SUB = "5f0c-sub-opaque"
@@ -1484,16 +1494,6 @@ class TestCorporateIdCheckLogging:
         assert str(exc).startswith(f"sub={_LOGGED_SUB} ")
         assert _LOGGED_EMAIL not in str(exc)
         assert "other-client" not in str(exc)
-
-    def test_callback_warning_carries_no_email_or_corporate_id(self, fake_redis, caplog):
-        caplog.set_level(logging.INFO, logger="main")
-        claims = _identifying_access_claims(**{"custom:corporate_id": "other-corp-5678"})
-        response = TestCorporateIdValidation()._do_callback(fake_redis, claims)
-        assert "login_error=access_denied" in response.headers["location"]
-        warnings = [r.getMessage() for r in caplog.records if "corporate-id check failed" in r.getMessage()]
-        assert warnings == [f"bridge_callback: corporate-id check failed: sub={_LOGGED_SUB} corporate_id mismatch"]
-        assert _LOGGED_EMAIL not in caplog.text
-        assert _CORPORATE_ID not in caplog.text
 
 
 class TestRefreshTokenCorporateId:
