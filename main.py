@@ -751,22 +751,28 @@ _JWKS_CACHE_TTL = timedelta(hours=1)
 _token_endpoint_cache: str | None = None
 
 
-def _without_url(exc: httpx.HTTPStatusError, label: str) -> httpx.HTTPStatusError:
-    """httpx puts the full request URL, and so the user pool id, in the message."""
+def _status_error_without_url(resp: httpx.Response, label: str) -> httpx.HTTPStatusError:
+    """httpx puts the full request URL, and so the user pool id, in its own message."""
     return httpx.HTTPStatusError(
-        f"{label} fetch returned HTTP {exc.response.status_code}",
-        request=exc.request,
-        response=exc.response,
+        f"{label} fetch returned HTTP {resp.status_code}",
+        request=resp.request,
+        response=resp,
     )
+
+
+def _has_error_status(resp: httpx.Response) -> bool:
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError:
+        return True
+    return False
 
 
 async def _get_idp_json(url: str, label: str) -> dict:
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.get(url)
-    try:
-        resp.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        raise _without_url(exc, label) from None
+    if _has_error_status(resp):
+        raise _status_error_without_url(resp, label)
     return resp.json()
 
 

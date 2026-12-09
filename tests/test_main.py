@@ -2562,6 +2562,8 @@ class TestIdpFetchLogsOmitPoolId:
             asyncio.run(m._get_jwks())
         assert str(raised.value) == "JWKS fetch returned HTTP 503"
         assert raised.value.response.status_code == 503
+        assert raised.value.__context__ is None
+        assert raised.value.__cause__ is None
         _assert_no_pool_id("".join(traceback.format_exception(raised.value)))
 
     def test_failed_jwks_fetch_logs_error_without_pool_id(self, idp_routes, fake_redis, caplog):
