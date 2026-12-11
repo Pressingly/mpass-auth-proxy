@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 import time
+import traceback
 from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -1424,6 +1425,77 @@ class TestCorporateIdValidation:
         assert response.status_code == 302
         assert "login_error=access_denied" in response.headers["location"]
 
+    def test_callback_warning_carries_no_email_or_corporate_id(self, fake_redis, caplog):
+        caplog.set_level(logging.INFO, logger="main")
+        claims = _identifying_access_claims(**{"custom:corporate_id": "other-corp-5678"})
+        response = self._do_callback(fake_redis, claims)
+        assert "login_error=access_denied" in response.headers["location"]
+        warnings = [r.getMessage() for r in caplog.records if "corporate-id check failed" in r.getMessage()]
+        assert warnings == [f"bridge_callback: corporate-id check failed: sub={_LOGGED_SUB} corporate_id mismatch"]
+        assert _LOGGED_EMAIL not in caplog.text
+        assert _CORPORATE_ID not in caplog.text
+
+
+_LOGGED_EMAIL = "alice@example.com"
+_LOGGED_SUB = "5f0c-sub-opaque"
+
+
+def _identifying_access_claims(**overrides):
+    return _cognito_access_claims(sub=_LOGGED_SUB, username=_LOGGED_EMAIL, **overrides)
+
+
+class TestCorporateIdCheckLogging:
+    """FOSS-637 / FOSS-163: the check logs sub and a match flag, never the email or a corporate id."""
+
+    def _validate(self, claims):
+        with patch.object(m, "SMB_CORPORATE_ID", _CORPORATE_ID), \
+             patch("main._get_jwks", new_callable=AsyncMock) as mock_jwks, \
+             patch("main.PyJWK.from_dict", return_value=_FakePyJWK()), \
+             patch("main.jwt.decode", return_value=claims), \
+             patch("main.jwt.get_unverified_header", return_value={"alg": "RS256", "kid": "k1"}):
+            mock_jwks.return_value = {"keys": [{"kid": "k1", "kty": "RSA"}]}
+            try:
+                asyncio.run(m._validate_corporate_id("access.token"))
+            except m.CorporateIdMismatch as exc:
+                return exc
+        return None
+
+    def _check_line(self, caplog) -> str:
+        lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("corporate-id check:")]
+        assert len(lines) == 1
+        return lines[0]
+
+    def test_success_logs_sub_and_match_flag_only(self, caplog):
+        caplog.set_level(logging.INFO, logger="main")
+        assert self._validate(_identifying_access_claims()) is None
+        line = self._check_line(caplog)
+        assert f"sub={_LOGGED_SUB}" in line
+        assert "corporate_id_match=True" in line
+        assert _CORPORATE_ID not in caplog.text
+        assert _LOGGED_EMAIL not in caplog.text
+
+    def test_wrong_organization_logs_neither_corporate_id(self, caplog):
+        caplog.set_level(logging.INFO, logger="main")
+        exc = self._validate(_identifying_access_claims(**{"custom:corporate_id": "other-corp-5678"}))
+        assert exc is not None and exc.reason == "wrong_organization"
+        assert "corporate_id_match=False" in self._check_line(caplog)
+        for text in (caplog.text, str(exc)):
+            assert _CORPORATE_ID not in text
+            assert "other-corp-5678" not in text
+
+    @pytest.mark.parametrize("overrides", [
+        {"client_id": "other-client"},
+        {"token_use": "id"},
+        {"custom:is_corporate": "false"},
+        {"custom:corporate_id": "other-corp-5678"},
+    ])
+    def test_every_mismatch_names_sub_not_email(self, overrides):
+        exc = self._validate(_identifying_access_claims(**overrides))
+        assert exc is not None
+        assert str(exc).startswith(f"sub={_LOGGED_SUB} ")
+        assert _LOGGED_EMAIL not in str(exc)
+        assert "other-client" not in str(exc)
+
 
 class TestRefreshTokenCorporateId:
     """Layer 1 — corporate-id check during token refresh."""
@@ -2428,3 +2500,101 @@ class TestExtraRedirectUrisImportTime:
 
     def test_unset_starts(self):
         assert self._import_with().returncode == 0
+
+
+_POOL_ID = urlparse(_ISSUER).path.strip("/")
+
+
+def _assert_no_pool_id(text: str) -> None:
+    assert _POOL_ID not in text, text
+
+
+@pytest.fixture()
+def idp_routes(monkeypatch) -> dict:
+    """Answers real httpx requests at the transport, so httpx's own logging runs."""
+    routes: dict = {}
+
+    async def handle(self_transport, request: httpx.Request) -> httpx.Response:
+        answer = routes[str(request.url)]
+        if isinstance(answer, Exception):
+            raise answer
+        status, body = answer
+        return httpx.Response(status, json=body, request=request)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    return routes
+
+
+class TestIdpFetchLogsOmitPoolId:
+    """The IdP's JWKS and discovery URLs embed the Cognito user pool id."""
+
+    def _seed_bridge_state(self, fake_redis: dict, state: str = "pool-id-log-state") -> str:
+        fake_redis[f"bridge_state:{state}"] = json.dumps({
+            "redirect_uri": _REDIRECT_URI,
+            "state": state,
+            "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        })
+        return state
+
+    def _callback(self, state: str):
+        return client.get(
+            "/mpass-callback?id_token=some.id.token&access_token=some.token",
+            cookies={"mpass_bridge": state},
+        )
+
+    def _error_messages(self, caplog) -> list[str]:
+        return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+    def test_http_client_loggers_stay_at_warning(self):
+        for name in ("httpx", "httpcore"):
+            assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING
+
+    def test_successful_jwks_fetch_logs_nothing_with_pool_id(self, idp_routes, caplog):
+        idp_routes[m.JWKS_URL] = (200, {"keys": []})
+        caplog.set_level(logging.DEBUG)
+        assert asyncio.run(m._get_jwks()) == {"keys": []}
+        assert not [r for r in caplog.records if r.name.startswith(("httpx", "httpcore"))]
+        _assert_no_pool_id(caplog.text)
+
+    def test_jwks_status_error_raises_without_url(self, idp_routes):
+        idp_routes[m.JWKS_URL] = (503, {})
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            asyncio.run(m._get_jwks())
+        assert str(raised.value) == "JWKS fetch returned HTTP 503"
+        assert raised.value.response.status_code == 503
+        assert raised.value.__context__ is None
+        assert raised.value.__cause__ is None
+        _assert_no_pool_id("".join(traceback.format_exception(raised.value)))
+
+    def test_failed_jwks_fetch_logs_error_without_pool_id(self, idp_routes, fake_redis, caplog):
+        idp_routes[m.JWKS_URL] = (503, {})
+        state = self._seed_bridge_state(fake_redis)
+        caplog.set_level(logging.DEBUG)
+        response = self._callback(state)
+        assert response.status_code == 502
+        assert (
+            "bridge_callback: JWKS fetch failed: HTTPStatusError: JWKS fetch returned HTTP 503"
+            in self._error_messages(caplog)
+        )
+        _assert_no_pool_id(caplog.text)
+
+    def test_unreachable_jwks_logs_error_without_pool_id(self, idp_routes, fake_redis, caplog):
+        idp_routes[m.JWKS_URL] = httpx.ConnectError("All connection attempts failed")
+        state = self._seed_bridge_state(fake_redis)
+        caplog.set_level(logging.DEBUG)
+        response = self._callback(state)
+        assert response.status_code == 502
+        errors = self._error_messages(caplog)
+        assert any("JWKS fetch failed: ConnectError" in message for message in errors), errors
+        _assert_no_pool_id(caplog.text)
+
+    def test_failed_discovery_on_refresh_logs_error_without_pool_id(self, idp_routes, caplog):
+        idp_routes[m.OIDC_DISCOVERY_URL] = (500, {})
+        caplog.set_level(logging.DEBUG)
+        response = client.post(
+            "/token", data={"grant_type": "refresh_token", "refresh_token": "r"},
+        )
+        assert response.status_code == 502
+        errors = self._error_messages(caplog)
+        assert any("OIDC discovery fetch returned HTTP 500" in message for message in errors), errors
+        _assert_no_pool_id(caplog.text)

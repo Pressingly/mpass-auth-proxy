@@ -67,6 +67,11 @@ logging.basicConfig(level=_LOG_LEVEL, handlers=[_handler])
 # WARNING-only regression this block exists to fix cannot silently return.
 logging.getLogger().setLevel(_LOG_LEVEL)
 
+# httpx logs every request URL at INFO, and the IdP's JWKS and discovery URLs
+# carry the Cognito user pool id. Their failures still reach our own loggers.
+for _http_logger_name in ("httpx", "httpcore"):
+    logging.getLogger(_http_logger_name).setLevel(logging.WARNING)
+
 logger = logging.getLogger(__name__)
 
 # Emitted after basicConfig — before it, this would itself hit lastResort.
@@ -746,6 +751,31 @@ _JWKS_CACHE_TTL = timedelta(hours=1)
 _token_endpoint_cache: str | None = None
 
 
+def _status_error_without_url(resp: httpx.Response, label: str) -> httpx.HTTPStatusError:
+    """httpx puts the full request URL, and so the user pool id, in its own message."""
+    return httpx.HTTPStatusError(
+        f"{label} fetch returned HTTP {resp.status_code}",
+        request=resp.request,
+        response=resp,
+    )
+
+
+def _has_error_status(resp: httpx.Response) -> bool:
+    try:
+        resp.raise_for_status()
+    except httpx.HTTPStatusError:
+        return True
+    return False
+
+
+async def _get_idp_json(url: str, label: str) -> dict:
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        resp = await client.get(url)
+    if _has_error_status(resp):
+        raise _status_error_without_url(resp, label)
+    return resp.json()
+
+
 async def _get_token_endpoint() -> str:
     # For Cognito, the issuer URL (cognito-idp.<region>.amazonaws.com/<pool>) is
     # NOT where /oauth2/token lives — that's on the OAuth/hosted-UI domain
@@ -753,10 +783,8 @@ async def _get_token_endpoint() -> str:
     # doc resolves this correctly across providers.
     global _token_endpoint_cache
     if _token_endpoint_cache is None:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(OIDC_DISCOVERY_URL)
-            resp.raise_for_status()
-            _token_endpoint_cache = resp.json()["token_endpoint"]
+        discovery = await _get_idp_json(OIDC_DISCOVERY_URL, "OIDC discovery")
+        _token_endpoint_cache = discovery["token_endpoint"]
         logger.info("OIDC token endpoint discovered: %s", _token_endpoint_cache)
     return _token_endpoint_cache
 
@@ -767,11 +795,8 @@ async def _get_jwks() -> dict:
     if _jwks_cache is None or (
         _jwks_fetched_at and (now - _jwks_fetched_at) > _JWKS_CACHE_TTL
     ):
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(JWKS_URL)
-            resp.raise_for_status()
-            _jwks_cache = resp.json()
-            _jwks_fetched_at = now
+        _jwks_cache = await _get_idp_json(JWKS_URL, "JWKS")
+        _jwks_fetched_at = now
     return _jwks_cache
 
 
@@ -822,36 +847,30 @@ async def _validate_corporate_id(access_token: str) -> None:
         leeway=60,
     )
 
-    username = claims.get("username", "?")
-    # Log `sub` rather than `username`: this line now reaches stdout on every
-    # login and every refresh, and `username` is the user's email address when
-    # the Cognito pool uses email as an alias attribute. `sub` is opaque, still
-    # correlates a session across services, and matches the identifier already
-    # used for the auth-code line below.
+    sub = claims.get("sub", "?")
+    corporate_id_matches = claims.get("custom:corporate_id") == SMB_CORPORATE_ID
+    # Log the opaque `sub`, never `username` (an email address when the pool uses
+    # email as an alias), and a match flag instead of the corporate ids: on a
+    # successful login the claim equals SMB_CORPORATE_ID, a deploy-config value.
     logger.info(
-        "corporate-id check: sub=%s is_corporate=%r corporate_id=%r expected=%r",
-        claims.get("sub", "?"),
+        "corporate-id check: sub=%s is_corporate=%r corporate_id_match=%s",
+        sub,
         claims.get("custom:is_corporate"),
-        claims.get("custom:corporate_id"),
-        SMB_CORPORATE_ID,
+        corporate_id_matches,
     )
 
     if claims.get("client_id") != OIDC_CLIENT_ID:
-        raise CorporateIdMismatch(f"user={username} client_id mismatch: {claims.get('client_id')}")
+        raise CorporateIdMismatch(f"sub={sub} client_id mismatch")
     if claims.get("token_use") != "access":
-        raise CorporateIdMismatch(f"user={username} token_use is not 'access': {claims.get('token_use')}")
+        raise CorporateIdMismatch(f"sub={sub} token_use is not 'access': {claims.get('token_use')}")
     if claims.get("custom:is_corporate") != "true":
         raise CorporateIdMismatch(
-            f"user={username} Individual (non-corporate) account rejected "
+            f"sub={sub} Individual (non-corporate) account rejected "
             f"(is_corporate={claims.get('custom:is_corporate')!r})",
             reason="not_corporate",
         )
-    if claims.get("custom:corporate_id") != SMB_CORPORATE_ID:
-        raise CorporateIdMismatch(
-            f"user={username} corporate_id mismatch: got {claims.get('custom:corporate_id')!r}, "
-            f"expected {SMB_CORPORATE_ID!r}",
-            reason="wrong_organization",
-        )
+    if not corporate_id_matches:
+        raise CorporateIdMismatch(f"sub={sub} corporate_id mismatch", reason="wrong_organization")
 
 
 def _portal_redirect_with_error(
@@ -1035,7 +1054,7 @@ async def _bridge_callback_impl(request: Request) -> Response:
         logger.warning("bridge_callback: invalid id_token: %s", exc)
         return Response(status_code=401, content="Invalid token")
     except httpx.HTTPError as exc:
-        logger.error("bridge_callback: JWKS fetch failed: %s", exc)
+        logger.error("bridge_callback: JWKS fetch failed: %s: %s", type(exc).__name__, exc)
         return Response(status_code=502, content="Unable to verify token")
 
     if not access_token:
