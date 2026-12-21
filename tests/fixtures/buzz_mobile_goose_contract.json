@@ -1,0 +1,62 @@
+{
+  "buzz_mobile_repo": "Pressingly/buzz-mobile",
+  "buzz_mobile_branch": "foss-main",
+  "buzz_mobile_commit": "adaea8d499cf29b48fb5910ae693c1e44fbab2d9",
+  "session_header": "X-BB-Session-Credential",
+  "proof_header": "Authorization",
+  "routes": {
+    "login": {
+      "method": "GET",
+      "path": "/api/goose/v1/auth/login",
+      "source": "lib/shared/hosted/browser_auth.dart:163-174",
+      "query": ["type", "product", "returnTo", "state", "code_challenge", "code_challenge_method"],
+      "callback_success_params": ["code", "state"],
+      "callback_error_params": ["error", "state"],
+      "callback_allowed_params_source": "lib/shared/hosted/browser_auth.dart:210-216"
+    },
+    "exchange": {
+      "method": "POST",
+      "path": "/api/goose/v1/auth/login/exchange",
+      "source": "lib/shared/hosted/builderlab_account.dart:290-308",
+      "request_fields": ["code", "code_verifier"],
+      "response_fields": ["session_credential", "expires_at"]
+    },
+    "me": {
+      "method": "GET",
+      "path": "/api/goose/v1/auth/me",
+      "source": "lib/shared/hosted/builderlab_account.dart:411-428",
+      "response_required_fields": ["subject", "expires_at"],
+      "response_optional_fields": ["email", "account_status"]
+    },
+    "current_identity": {
+      "method": "POST",
+      "path": "/api/goose/v1/buzz/nostr-identities/current",
+      "source": "lib/shared/hosted/organization_identity.dart:7-17; ios/BuzzPushKit/Sources/BuzzPushKit/BuzzRelayAssertionIssuer.swift:268-294",
+      "request_body": {},
+      "response_fields": ["identity"],
+      "identity_fields": ["pubkey_hex"]
+    },
+    "assertions": {
+      "method": "POST",
+      "path": "/api/goose/v1/buzz/identity/assertions",
+      "source": "lib/shared/hosted/builderlab_account.dart:534-548; lib/shared/hosted/hosted_relay_auth.dart:521-537; ios/BuzzPushKit/Sources/BuzzPushKit/BuzzRelayAssertionIssuer.swift:312-343",
+      "request_fields": ["relay_url", "nostr_pubkey"],
+      "response_fields": ["assertion", "nostr_pubkey", "expires_at"]
+    },
+    "key_recovery": {
+      "method": "POST",
+      "path": "/api/goose/v1/buzz/nsec-backups/recovery",
+      "source": "lib/shared/hosted/organization_identity.dart:22-35; lib/shared/hosted/hosted_identity_service.dart:463-503",
+      "request_body": {},
+      "response_fields": ["backups", "failed_backup_ids"],
+      "backup_fields": ["backup_id", "nostr_pubkey", "secret_key"]
+    },
+    "backup_status": {
+      "method": "POST",
+      "path": "/api/goose/v1/buzz/nsec-backups/status",
+      "source": "lib/shared/hosted/organization_key_backup.dart:96-123",
+      "request_body": {},
+      "status": 404
+    }
+  }
+}
