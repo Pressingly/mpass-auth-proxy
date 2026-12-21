@@ -32,6 +32,7 @@ from tests.test_nip_fa_assertions import redis_store  # noqa: F401
 from tests.test_nip_fa_config import _ENABLED, _run_main
 from tests.test_nip_fa_identity_key import _expected_keypair, identity_store  # noqa: F401
 from tests.test_nip_fa_login import (  # noqa: F401  (fixtures apply by import)
+    _HANDOFF_SECRET,
     _MPASS_ID,
     _REFRESH_TOKEN,
     _RETURN_TO,
@@ -296,7 +297,7 @@ class TestNipFaUntouched:
     def test_a_nip_fa_code_is_refused_by_the_goose_exchange(self, redis_store, clock):
         code = _login_code()
 
-        assert _goose_exchange(code, verifier=_VERIFIER).status_code == 400
+        assert _goose_exchange(code, verifier=_HANDOFF_SECRET).status_code == 400
         assert _exchange(code).status_code == 400
 
     def test_a_goose_code_is_refused_by_the_nip_fa_exchange(self, redis_store, clock):

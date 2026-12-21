@@ -142,7 +142,7 @@ class GooseRoutes:
     async def start_login(self, request: Request) -> Response:
         login = parse_goose_login(request.query_params.multi_items(), self._config.callback_uri)
         if login is None:
-            logger.warning("goose: login start refused; returnTo, state or PKCE challenge is not acceptable")
+            logger.debug("goose: login start refused; returnTo, state or PKCE challenge is not acceptable")
             return invalid_request()
         return await self._backend.begin_login({
             "flow": GOOSE_FLOW_TAG,
@@ -203,6 +203,7 @@ class GooseRoutes:
         keypair = _issued(await self._backend.identity_key(lookup))
         if isinstance(keypair, Response):
             return keypair
+        logger.info("goose: key recovered mpass_id=%s", lookup.session.identity.sub)
         return adapter_json(recovery_view(keypair))
 
     async def backup_status(self, request: Request) -> Response:

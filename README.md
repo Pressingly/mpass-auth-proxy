@@ -56,8 +56,7 @@ in `docker-compose.yml` in `Pressingly/foss-server-bundle` (private), and it
 lists the non-Buzz paths in the table above, including `/.well-known/jwks.json`.
 Every public Buzz adapter route lives under `/nip-fa/` (see `nip_fa/`), so the
 rule needs one `PathPrefix(`/nip-fa/`)` for all of them rather than a `Path()`
-per route. That entry is **not there yet**: it lands with the bundle's Buzz
-work, and until then no `/nip-fa/` route is reachable through Traefik.
+per route.
 
 With `BUZZ_MOBILE_COMPAT_ENABLED` on, the Buzz mobile app's routes live under
 `/api/goose/`, which needs its own `PathPrefix(`/api/goose/`)` on the same
