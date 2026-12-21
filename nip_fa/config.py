@@ -69,8 +69,9 @@ class AgentConfig:
 @dataclass(frozen=True)
 class GooseCompatConfig:
     """The Buzz mobile `/api/goose` compat surface, on only with
-    BUZZ_MOBILE_COMPAT_ENABLED. `callback_uri` is the one private-use return
-    address its login accepts, compared byte for byte."""
+    BUZZ_MOBILE_COMPAT_ENABLED, which is read only with BUZZ_ADAPTER_ENABLED on.
+    `callback_uri` is the one private-use return address its login accepts,
+    compared byte for byte."""
 
     callback_uri: str
     assertions_url: str
@@ -92,13 +93,7 @@ class AdapterConfig:
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> "AdapterConfig":
-        mobile_compat = _mobile_compat_on(environ)
         if not _flag_on(environ.get("BUZZ_ADAPTER_ENABLED", "")):
-            if mobile_compat:
-                raise AdapterConfigError(
-                    "BUZZ_MOBILE_COMPAT_ENABLED is on but BUZZ_ADAPTER_ENABLED is off — refusing to start. "
-                    "The /api/goose routes are a second face of the Buzz adapter and need it on."
-                )
             return cls(enabled=False)
         _require_launchpad_db(environ)
         public_origin = _public_origin(environ)
@@ -115,7 +110,7 @@ class AdapterConfig:
             assertions_url=public_origin + ASSERTIONS_PATH,
             revocation=revocation,
             agents=_agent_config(environ, public_origin, revocation),
-            goose=_goose_config(environ, public_origin) if mobile_compat else None,
+            goose=_goose_config(environ, public_origin) if _mobile_compat_on(environ) else None,
         )
 
 

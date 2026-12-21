@@ -137,7 +137,7 @@ presents to a relay. It needs:
 ### Buzz mobile compat (`/api/goose`)
 
 The Buzz mobile app speaks a Builderlab-style account API under `/api/goose`.
-`BUZZ_MOBILE_COMPAT_ENABLED` (off by default, needs `BUZZ_ADAPTER_ENABLED`)
+`BUZZ_MOBILE_COMPAT_ENABLED` (off by default, read only with `BUZZ_ADAPTER_ENABLED` on)
 serves it as thin routes over the adapter's own login, session, identity-key
 and assertion services; `docs/api-goose-compat.md` maps each route to its
 service. With it off every `/api/goose` path is a `404`. It needs:
@@ -152,8 +152,9 @@ service. With it off every `/api/goose` path is a `404`. It needs:
   app's `BUZZ_BUILDERLAB_URL` must be that same origin.
 
 `/nip-fa` is unchanged by the flag: it still accepts only loopback callbacks.
-The service refuses to start when the flag is on and the adapter is off, the
-callback is missing or malformed, or the flag is neither true nor false.
+Like the other Buzz flags it is read only with the adapter on. With the
+adapter on, the service refuses to start when the callback is missing or
+malformed, or the flag is neither true nor false.
 
 Each Buzz relay's NIP-FI issuer policy must match, or the relay rejects every
 assertion:

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -11,7 +12,7 @@ import jwt as pyjwt
 import pytest
 
 import main as m
-from nip_fa.adapter import CODE_TTL_SECONDS, _code_key
+from nip_fa.adapter import CODE_TTL_SECONDS, NipFaAdapter, _code_key
 from nip_fa.config import AdapterConfig, AdapterConfigError, GooseCompatConfig
 from nip_fa.goose_routes import PLATFORM_BACKUP_ID
 from nip_fa.goose_validation import is_private_use_callback
@@ -186,12 +187,11 @@ class TestMobileCompatConfig:
         with pytest.raises(AdapterConfigError, match="BUZZ_MOBILE_COMPAT_ENABLED must be true or false"):
             AdapterConfig.from_env({**_ENABLED, **_MOBILE_ENV, "BUZZ_MOBILE_COMPAT_ENABLED": flag})
 
-    def test_on_without_the_adapter_refuses_to_start(self):
-        with pytest.raises(AdapterConfigError, match="BUZZ_ADAPTER_ENABLED is off"):
-            AdapterConfig.from_env({**_MOBILE_ENV, "BUZZ_ADAPTER_ENABLED": "false"})
-
-    def test_off_with_the_adapter_off_needs_nothing(self):
-        assert AdapterConfig.from_env({"BUZZ_MOBILE_COMPAT_ENABLED": ""}).enabled is False
+    @pytest.mark.parametrize("flag", ["true", "maybe", ""])
+    def test_is_not_read_while_the_adapter_is_off(self, flag):
+        config = AdapterConfig.from_env({"BUZZ_ADAPTER_ENABLED": "false", "BUZZ_MOBILE_COMPAT_ENABLED": flag})
+        assert config.enabled is False
+        assert config.goose is None
 
     @pytest.mark.parametrize("callback", [
         "",
@@ -256,10 +256,23 @@ class TestFlagOff:
         assert statuses.pop("nip_fa_custom_scheme") == 400
         assert statuses == {name: 404 for name in _ROUTES}
 
-    def test_flag_on_without_the_adapter_refuses_to_start(self):
-        result = _run_main("import main\n", **_MOBILE_ENV)
-        assert result.returncode != 0
-        assert "BUZZ_ADAPTER_ENABLED is off" in result.stderr
+    def test_flag_on_with_the_adapter_off_starts_without_the_goose_surface(self):
+        result = _run_main(_GOOSE_PROBE, **_MOBILE_ENV)
+
+        assert result.returncode == 0, result.stderr
+        statuses = json.loads(result.stdout.strip().splitlines()[-1])
+        assert statuses == {**{name: 404 for name in _ROUTES}, "nip_fa_custom_scheme": 404}
+
+    def test_an_adapter_without_the_goose_surface_does_not_own_a_goose_login(self):
+        adapter = NipFaAdapter(replace(m._BUZZ_ADAPTER_CONFIG, goose=None), m._PlatformGateway())
+
+        assert adapter.goose is None
+        assert adapter.owns({"flow": "nip-fa"})
+        assert not adapter.owns({"flow": "goose"})
+        assert not any(route.path.startswith("/api/goose") for route in adapter.router.routes)
+
+    def test_the_running_adapter_owns_both_flows(self):
+        assert m._buzz_adapter.owns({"flow": "goose"}) and m._buzz_adapter.owns({"flow": "nip-fa"})
 
 
 class TestNipFaUntouched:

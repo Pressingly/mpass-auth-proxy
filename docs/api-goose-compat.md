@@ -19,7 +19,7 @@ its platform-held Nostr key without patching its account client.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
-| `BUZZ_MOBILE_COMPAT_ENABLED` | off | Mounts `/api/goose`. Empty, `false`, `0` or `no` is off; `true`, `1` or `yes` is on; anything else refuses to start. Needs `BUZZ_ADAPTER_ENABLED`, or the service refuses to start. With it off every `/api/goose` path is `404`. |
+| `BUZZ_MOBILE_COMPAT_ENABLED` | off | Mounts `/api/goose`. Read only with `BUZZ_ADAPTER_ENABLED` on, like the other Buzz flags. Empty, `false`, `0` or `no` is off; `true`, `1` or `yes` is on; anything else refuses to start. With it off, or the adapter off, every `/api/goose` path is `404`. |
 | `BUZZ_MOBILE_CALLBACK_URI` | none | Required with the flag on. The one return address login accepts, compared byte for byte: an RFC 8252 section 7.1 private-use URI, a lowercase reverse-DNS scheme (it contains a dot) and a single-slash path, no authority (so no userinfo), no query, no fragment. It must equal the app build's `<BUZZ_AUTH_CALLBACK_SCHEME>:/auth/callback`. Missing or malformed refuses to start. |
 | `BUZZ_ADAPTER_PUBLIC_ORIGIN` | `MPASS_CALLBACK_URL` origin | Existing adapter setting. The NIP-98 `u` tag on assertions must be `<origin>/api/goose/v1/buzz/identity/assertions`, so the app's `BUZZ_BUILDERLAB_URL` must be this origin. |
 
