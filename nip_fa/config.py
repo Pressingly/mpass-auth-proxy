@@ -5,7 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from .routes import AGENT_ASSERTION_PATH, AGENT_GRANT_PATH, ASSERTIONS_PATH
+from .goose_validation import is_private_use_callback
+from .routes import AGENT_ASSERTION_PATH, AGENT_GRANT_PATH, ASSERTIONS_PATH, GOOSE_ASSERTIONS_PATH
 from .urls import is_canonical_https_origin, is_canonical_relay_url, is_internal_http_origin, relay_audience
 
 DEFAULT_SESSION_TTL_SECONDS = 2_592_000
@@ -66,6 +67,16 @@ class AgentConfig:
 
 
 @dataclass(frozen=True)
+class GooseCompatConfig:
+    """The Buzz mobile `/api/goose` compat surface, on only with
+    BUZZ_MOBILE_COMPAT_ENABLED. `callback_uri` is the one private-use return
+    address its login accepts, compared byte for byte."""
+
+    callback_uri: str
+    assertions_url: str
+
+
+@dataclass(frozen=True)
 class AdapterConfig:
     enabled: bool
     session_ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS
@@ -77,10 +88,17 @@ class AdapterConfig:
     assertions_url: str = ""
     revocation: RevocationConfig | None = None
     agents: AgentConfig | None = None
+    goose: GooseCompatConfig | None = None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> "AdapterConfig":
+        mobile_compat = _mobile_compat_on(environ)
         if not _flag_on(environ.get("BUZZ_ADAPTER_ENABLED", "")):
+            if mobile_compat:
+                raise AdapterConfigError(
+                    "BUZZ_MOBILE_COMPAT_ENABLED is on but BUZZ_ADAPTER_ENABLED is off — refusing to start. "
+                    "The /api/goose routes are a second face of the Buzz adapter and need it on."
+                )
             return cls(enabled=False)
         _require_launchpad_db(environ)
         public_origin = _public_origin(environ)
@@ -97,7 +115,38 @@ class AdapterConfig:
             assertions_url=public_origin + ASSERTIONS_PATH,
             revocation=revocation,
             agents=_agent_config(environ, public_origin, revocation),
+            goose=_goose_config(environ, public_origin) if mobile_compat else None,
         )
+
+
+def _mobile_compat_on(environ: Mapping[str, str]) -> bool:
+    raw = environ.get("BUZZ_MOBILE_COMPAT_ENABLED", "").strip().lower()
+    if raw in _TRUTHY:
+        return True
+    if raw in ("", *_FALSY):
+        return False
+    raise AdapterConfigError(
+        f"BUZZ_MOBILE_COMPAT_ENABLED must be true or false, got {raw!r} — refusing to start."
+    )
+
+
+def _goose_config(environ: Mapping[str, str], public_origin: str) -> GooseCompatConfig:
+    return GooseCompatConfig(
+        callback_uri=_mobile_callback_uri(environ),
+        assertions_url=public_origin + GOOSE_ASSERTIONS_PATH,
+    )
+
+
+def _mobile_callback_uri(environ: Mapping[str, str]) -> str:
+    raw = environ.get("BUZZ_MOBILE_CALLBACK_URI", "").strip()
+    if not is_private_use_callback(raw):
+        raise AdapterConfigError(
+            f"BUZZ_MOBILE_COMPAT_ENABLED is on, so BUZZ_MOBILE_CALLBACK_URI must be the app's RFC 8252 "
+            f"private-use callback: a lowercase reverse-DNS scheme and a single-slash path, with no "
+            f"authority, query or fragment (e.g. com.example.buzz:/auth/callback); got {raw!r} "
+            "— refusing to start."
+        )
+    return raw
 
 
 def _revocation_config(environ: Mapping[str, str], relay_urls: list[str]) -> RevocationConfig | None:
