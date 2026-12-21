@@ -2,6 +2,8 @@
 
 from fastapi.responses import JSONResponse, RedirectResponse
 
+from .identities import KeyIssuanceStatus
+
 NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -63,6 +65,18 @@ def agent_not_found() -> JSONResponse:
 
 def issuance_unavailable() -> JSONResponse:
     return denial(503, "issuance_unavailable")
+
+
+_KEY_REFUSALS = {
+    KeyIssuanceStatus.REVOKED: authorization_denied,
+    KeyIssuanceStatus.BINDING_MISMATCH: binding_mismatch,
+    KeyIssuanceStatus.UNAVAILABLE: issuance_unavailable,
+}
+
+
+def key_refusal(status: KeyIssuanceStatus) -> JSONResponse | None:
+    refusal = _KEY_REFUSALS.get(status)
+    return refusal() if refusal is not None else None
 
 
 def adapter_redirect(url: str) -> RedirectResponse:

@@ -31,6 +31,13 @@ FastAPI + uvicorn, Redis/Valkey for short-lived bridge state.
 | `POST` | `/nip-fa/v1/nip-fi/agent-grant` | Buzz NIP-FA agent grant (RFC 8693 form with the owner's session as `subject_token`, a NIP-OA `owner_attestation`, and a NIP-98 proof by the agent key): enrolls the agent and returns an opaque grant (only when `BUZZ_AGENTS_ENABLED`) |
 | `POST` | `/nip-fa/v1/nip-fi/agent-assertion` | Buzz NIP-FA agent assertion (Bearer agent grant + NIP-98 proof by the agent key): returns a `nip-fi-agent+jwt` carrying `nostr_owner_pubkey` |
 | `POST` | `/nip-fa/v1/nip-fi/agent-revoke` | Buzz NIP-FA agent revocation (Bearer owner session, form `agent_pubkey`): revokes the agent for good and disconnects it on every relay |
+| `GET`  | `/api/goose/v1/auth/login` | Buzz mobile compat login (only when `BUZZ_MOBILE_COMPAT_ENABLED`): validates `returnTo` against `BUZZ_MOBILE_CALLBACK_URI` exactly, the `state` and the S256 PKCE challenge, then joins the same Moneta login as `/nip-fa`. See `docs/api-goose-compat.md` for every `/api/goose` route |
+| `POST` | `/api/goose/v1/auth/login/exchange` | Buzz mobile compat code exchange: `{code, code_verifier}` for `{session_credential, expires_at}`, the same adapter session `/nip-fa` issues |
+| `GET`  | `/api/goose/v1/auth/me` | Buzz mobile compat session check (`X-BB-Session-Credential`): `{subject, expires_at, email?}` |
+| `POST` | `/api/goose/v1/buzz/nostr-identities/current` | Buzz mobile compat: the session's bound public key `{identity: {pubkey_hex}}` |
+| `POST` | `/api/goose/v1/buzz/identity/assertions` | Buzz mobile compat relay assertion (`X-BB-Session-Credential` + NIP-98 proof in `Authorization`) |
+| `POST` | `/api/goose/v1/buzz/nsec-backups/recovery` | Buzz mobile compat key recovery: the platform-held key, same gates as `/nip-fa/v1/identity/key` |
+| `POST` | `/api/goose/v1/buzz/nsec-backups/status` | Buzz mobile compat: always `404`, the platform holds the key so the app keeps no backups here |
 | `POST` | `/internal/nip-fa/v1/identity/revoke` | Internal, never routed publicly (Bearer `BUZZ_ADMIN_TOKEN`, JSON `{"mpass_id"}`): revokes a user's Buzz identity for good, ends their adapter sessions and login codes, and disconnects their key on every relay (only when `BUZZ_REVOCATION_ENABLED`) |
 | `GET`  | `/internal/nip-fa/v1/identity/pubkey?mpass_id=` | Internal, never routed publicly (Bearer `BUZZ_ADMIN_TOKEN`): the stored Buzz pubkey for an mPass ID, `404` until the user has signed in to Buzz once |
 | `GET`  | `/.well-known/jwks.json` | Public signing key, served when `LAUNCHPAD_EMAIL_CAPTURE` or `BUZZ_ADAPTER_ENABLED` is on (404 otherwise) |
@@ -49,8 +56,11 @@ in `docker-compose.yml` in `Pressingly/foss-server-bundle` (private), and it
 lists the non-Buzz paths in the table above, including `/.well-known/jwks.json`.
 Every public Buzz adapter route lives under `/nip-fa/` (see `nip_fa/`), so the
 rule needs one `PathPrefix(`/nip-fa/`)` for all of them rather than a `Path()`
-per route. That entry is **not there yet**: it lands with the bundle's Buzz
-work, and until then no `/nip-fa/` route is reachable through Traefik.
+per route.
+
+With `BUZZ_MOBILE_COMPAT_ENABLED` on, the Buzz mobile app's routes live under
+`/api/goose/`, which needs its own `PathPrefix(`/api/goose/`)` on the same
+router, without ForwardAuth. Leave it out while the flag is off.
 
 The `/internal/` routes are the exception: they must **never** be added to any
 Traefik router. Operators reach them on the service's internal hostname, for
@@ -122,6 +132,28 @@ presents to a relay. It needs:
 - A signing key: assertions are RS256 with the same key and `kid` email capture
   uses, so with the adapter on the service loads it (and serves the JWKS) even
   with capture off, from the sources `.env.example` lists.
+
+### Buzz mobile compat (`/api/goose`)
+
+The Buzz mobile app speaks a Builderlab-style account API under `/api/goose`.
+`BUZZ_MOBILE_COMPAT_ENABLED` (off by default, read only with `BUZZ_ADAPTER_ENABLED` on)
+serves it as thin routes over the adapter's own login, session, identity-key
+and assertion services; `docs/api-goose-compat.md` maps each route to its
+service. With it off every `/api/goose` path is a `404`. It needs:
+
+- `BUZZ_MOBILE_CALLBACK_URI` (required with the flag on): the app's sign-in
+  return address, an RFC 8252 private-use URI such as
+  `com.example.buzz:/auth/callback`: a lowercase reverse-DNS scheme and a
+  single-slash path, with no authority, query or fragment. Login accepts this
+  one value, compared byte for byte, and never a loopback address.
+- The NIP-98 `u` tag on `/api/goose` assertions is
+  `<BUZZ_ADAPTER_PUBLIC_ORIGIN>/api/goose/v1/buzz/identity/assertions`, so the
+  app's `BUZZ_BUILDERLAB_URL` must be that same origin.
+
+`/nip-fa` is unchanged by the flag: it still accepts only loopback callbacks.
+Like the other Buzz flags it is read only with the adapter on. With the
+adapter on, the service refuses to start when the callback is missing or
+malformed, or the flag is neither true nor false.
 
 Each Buzz relay's NIP-FI issuer policy must match, or the relay rejects every
 assertion:
