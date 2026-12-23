@@ -1,12 +1,18 @@
 """Response builders. Every adapter response carries `Cache-Control: no-store`."""
 
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+
+from .identities import KeyIssuanceStatus
 
 NO_STORE = {"Cache-Control": "no-store"}
 
 
 def adapter_json(body: dict, status_code: int = 200) -> JSONResponse:
     return JSONResponse(content=body, status_code=status_code, headers=NO_STORE)
+
+
+def no_content() -> Response:
+    return Response(status_code=204, headers=NO_STORE)
 
 
 def denial(status_code: int, error: str) -> JSONResponse:
@@ -63,6 +69,18 @@ def agent_not_found() -> JSONResponse:
 
 def issuance_unavailable() -> JSONResponse:
     return denial(503, "issuance_unavailable")
+
+
+_KEY_REFUSALS = {
+    KeyIssuanceStatus.REVOKED: authorization_denied,
+    KeyIssuanceStatus.BINDING_MISMATCH: binding_mismatch,
+    KeyIssuanceStatus.UNAVAILABLE: issuance_unavailable,
+}
+
+
+def key_refusal(status: KeyIssuanceStatus) -> JSONResponse | None:
+    refusal = _KEY_REFUSALS.get(status)
+    return refusal() if refusal is not None else None
 
 
 def adapter_redirect(url: str) -> RedirectResponse:

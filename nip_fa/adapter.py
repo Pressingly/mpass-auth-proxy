@@ -32,6 +32,7 @@ from .assertions import (
 )
 from .bodies import RequestTooLarge, read_body_within
 from .config import AdapterConfig
+from .goose_routes import GOOSE_FLOW_TAG, GooseRoutes
 from .identities import (
     IdentityKeyService,
     IdentityStore,
@@ -49,6 +50,7 @@ from .responses import (
     invalid_proof,
     invalid_request,
     issuance_unavailable,
+    key_refusal,
     rate_limited,
     request_too_large,
     session_expired,
@@ -81,6 +83,7 @@ from .sessions import (
     rfc3339,
 )
 from .urls import relay_authority
+from .goose_validation import callback_params
 from .validation import challenge_matches, parse_exchange_body, parse_login_start, with_query_params
 
 logger = logging.getLogger(__name__)
@@ -146,20 +149,8 @@ def session_view(session: Session) -> dict:
     return view
 
 
-_KEY_REFUSALS = {
-    KeyIssuanceStatus.REVOKED: authorization_denied,
-    KeyIssuanceStatus.BINDING_MISMATCH: binding_mismatch,
-    KeyIssuanceStatus.UNAVAILABLE: issuance_unavailable,
-}
-
-
-def _key_refusal(status: KeyIssuanceStatus) -> Response | None:
-    refusal = _KEY_REFUSALS.get(status)
-    return refusal() if refusal is not None else None
-
-
 def _issuance_response(issuance: KeyIssuance) -> Response:
-    refusal = _key_refusal(issuance.status)
+    refusal = key_refusal(issuance.status)
     if refusal is not None:
         return refusal
     keypair = issuance.keypair
@@ -176,8 +167,8 @@ class _AssertionInput:
         return "_AssertionInput(<redacted>)"
 
 
-async def _read_assertion_input(request: Request) -> _AssertionInput | Response:
-    proofs = request.headers.getlist("nostr-authorization")
+async def _read_assertion_input(request: Request, proof_header: str) -> _AssertionInput | Response:
+    proofs = request.headers.getlist(proof_header)
     if len(proofs) != 1 or "content-encoding" in request.headers:
         return invalid_request()
     try:
@@ -188,6 +179,14 @@ async def _read_assertion_input(request: Request) -> _AssertionInput | Response:
     if body is None:
         return invalid_request()
     return _AssertionInput(proof=proofs[0], raw_body=raw, body=body)
+
+
+def _nip_fa_callback_params(bridge_data: dict, params: dict[str, str]) -> dict[str, str]:
+    return params
+
+
+def _goose_callback_params(bridge_data: dict, params: dict[str, str]) -> dict[str, str]:
+    return callback_params(bridge_data["state"], params)
 
 
 def _single_bearer_token(headers: Headers) -> tuple[str | None, Response | None]:
@@ -272,12 +271,19 @@ class NipFaAdapter:
         self.admin, self.repusher = _revocation_parts(
             config, revocation_store or LaunchpadRevocationStore(gateway.launchpad_pool), subjects, disconnector, clock
         )
+        self.goose = GooseRoutes(self, config.goose) if config.goose is not None else None
+        self._callback_params = {
+            FLOW_TAG: _nip_fa_callback_params,
+            **({GOOSE_FLOW_TAG: _goose_callback_params} if self.goose is not None else {}),
+        }
         self._background: asyncio.Task | None = None
         self.router = self._build_router()
 
     def _build_router(self) -> APIRouter:
         router = APIRouter()
         router.include_router(self._public_router())
+        if self.goose is not None:
+            router.include_router(self.goose.router)
         if self.admin is not None:
             router.include_router(self.admin.router)
         return router
@@ -308,26 +314,34 @@ class NipFaAdapter:
         return router
 
     def owns(self, bridge_data: dict) -> bool:
-        return bridge_data.get("flow") == FLOW_TAG
+        return bridge_data.get("flow") in self._callback_params
 
     async def start_login(self, request: Request) -> Response:
         login = parse_login_start(request.query_params.multi_items())
         if login is None:
             return invalid_request()
-        bridge_data = {
+        return await self.begin_login({
             "flow": FLOW_TAG,
             "return_to": login.return_to,
             "handoff_challenge": login.handoff_challenge,
-        }
+        })
+
+    async def begin_login(self, bridge_data: dict) -> Response:
+        """Parks a validated login and sends the browser to mPass. Callers
+        validate `return_to` for their surface before calling this."""
         response = await self._gateway.begin_moneta_login(secrets.token_urlsafe(32), bridge_data)
         response.headers.update({"Cache-Control": "no-store"})
         return response
+
+    def _callback_redirect(self, bridge_data: dict, params: dict[str, str]) -> Response:
+        params = self._callback_params[bridge_data["flow"]](bridge_data, params)
+        return adapter_redirect(with_query_params(bridge_data["return_to"], params))
 
     def deny_login(
         self, bridge_data: dict, error: str = "access_denied", description: str | None = None
     ) -> Response:
         params = {"error": error, **({"error_description": description} if description else {})}
-        return adapter_redirect(with_query_params(bridge_data["return_to"], params))
+        return self._callback_redirect(bridge_data, params)
 
     async def complete_login(self, bridge_data: dict, claims: dict, refresh_token: str) -> Response:
         """Called by /mpass-callback once the id_token is verified and the
@@ -357,14 +371,15 @@ class NipFaAdapter:
         )
         code = secrets.token_urlsafe(32)
         record = {
+            "flow": bridge_data["flow"],
             "handoff_challenge": bridge_data["handoff_challenge"],
             "identity": asdict(identity),
             "refresh_token": refresh_token,
         }
         sealed = self.sealer.seal(code, record, LOGIN_CODE_RECORD)
         await self._gateway.redis().setex(_code_key(code), CODE_TTL_SECONDS, sealed)
-        logger.info("nip-fa: login code issued for mpass_id=%s", mpass_id)
-        return adapter_redirect(with_query_params(bridge_data["return_to"], {"code": code}))
+        logger.info("nip-fa: login code issued for mpass_id=%s flow=%s", mpass_id, bridge_data["flow"])
+        return self._callback_redirect(bridge_data, {"code": code})
 
     async def exchange_code(self, request: Request) -> Response:
         if request.headers.get("content-encoding"):
@@ -376,28 +391,39 @@ class NipFaAdapter:
         exchange = parse_exchange_body(raw)
         if exchange is None:
             return invalid_request()
+        opened = await self.redeem_login_code(exchange.code, exchange.handoff_secret, FLOW_TAG)
+        if isinstance(opened, Response):
+            return opened
+        session_token, session = opened
+        return adapter_json({"session_token": session_token, **session_view(session)})
 
-        stored = await self._gateway.redis().getdel(_code_key(exchange.code))
+    async def redeem_login_code(
+        self, code: str, handoff_secret: str, flow: str
+    ) -> tuple[str, Session] | Response:
+        """Burns a login code and opens a session for it. `flow` is the
+        surface redeeming it: a code is good only on the surface that issued it."""
+        stored = await self._gateway.redis().getdel(_code_key(code))
         if not stored:
             logger.warning("nip-fa: exchange with unknown or expired code")
             return invalid_request()
-        record = self.sealer.unseal(exchange.code, stored, LOGIN_CODE_RECORD)
+        record = self.sealer.unseal(code, stored, LOGIN_CODE_RECORD)
         if record is None:
             logger.error("nip-fa: login code record failed to unseal; code burned")
             return invalid_request()
         identity = Identity(**record["identity"])
+        if record.get("flow", FLOW_TAG) != flow:
+            logger.warning("nip-fa: exchange refused for mpass_id=%s reason=wrong_surface; code burned", identity.sub)
+            return invalid_request()
         if await self.sessions.subject_revoked(identity.sub):
             logger.warning("nip-fa: exchange refused for revoked mpass_id=%s; code burned", identity.sub)
             return invalid_request()
-        if not challenge_matches(exchange.handoff_secret, record["handoff_challenge"]):
+        if not challenge_matches(handoff_secret, record["handoff_challenge"]):
             logger.warning("nip-fa: handoff secret mismatch for mpass_id=%s; code burned", identity.sub)
             return invalid_request()
 
-        session_token, session = await self.sessions.open(
-            identity, record["refresh_token"], self._config.session_ttl_seconds
-        )
-        logger.info("nip-fa: session opened for mpass_id=%s", identity.sub)
-        return adapter_json({"session_token": session_token, **session_view(session)})
+        opened = await self.sessions.open(identity, record["refresh_token"], self._config.session_ttl_seconds)
+        logger.info("nip-fa: session opened for mpass_id=%s flow=%s", identity.sub, flow)
+        return opened
 
     async def authenticate(self, headers: Headers) -> tuple[SessionLookup | None, Response | None]:
         """Shared session gate for every Bearer-authenticated adapter route.
@@ -405,12 +431,18 @@ class NipFaAdapter:
         token, denial = _single_bearer_token(headers)
         if denial is not None:
             return None, denial
+        return await self.authenticate_token(token)
+
+    async def authenticate_token(self, token: str) -> tuple[SessionLookup | None, Response | None]:
         lookup = await self.sessions.lookup(token)
         if lookup.status is LookupStatus.MISSING:
             return None, session_required()
         if lookup.status is LookupStatus.ENDED:
             return None, session_expired()
         return lookup, None
+
+    async def end_session(self, token: str) -> Session | None:
+        return await self.sessions.end(token)
 
     async def check_session(self, request: Request) -> Response:
         lookup, denial = await self.authenticate(request.headers)
@@ -425,9 +457,21 @@ class NipFaAdapter:
         lookup, denial = await self.authenticate(request.headers)
         if denial is not None:
             return denial
+        return _issuance_response(await self.identity_key(lookup))
+
+    async def identity_key(self, lookup: SessionLookup) -> KeyIssuance:
+        """The custodial keypair for an authenticated session, refused while
+        the session's IdP revalidation is unavailable."""
         if lookup.revalidation is Revalidation.UNAVAILABLE:
-            return issuance_unavailable()
-        return _issuance_response(await self.identity_keys.issue(lookup.session.identity))
+            return KeyIssuance(KeyIssuanceStatus.UNAVAILABLE)
+        return await self.identity_keys.issue(lookup.session.identity)
+
+    async def bound_key(self, lookup: SessionLookup) -> KeyIssuance:
+        """As identity_key, without the issuance log line: for callers that
+        hand out only the public key."""
+        if lookup.revalidation is Revalidation.UNAVAILABLE:
+            return KeyIssuance(KeyIssuanceStatus.UNAVAILABLE)
+        return await self.identity_keys.bind(lookup.session.identity)
 
     async def issue_assertion(self, request: Request) -> Response:
         """NIP-FA "Relay assertion". Authenticate (session, then NIP-98 proof of
@@ -437,19 +481,27 @@ class NipFaAdapter:
         lookup, denial = await self.authenticate(request.headers)
         if denial is not None:
             return denial
+        return await self.assert_for_session(lookup, request, "nostr-authorization", self._config.assertions_url)
+
+    async def assert_for_session(
+        self, lookup: SessionLookup, request: Request, proof_header: str, assertions_url: str
+    ) -> Response:
+        """The relay assertion pipeline after session authentication. Each
+        surface names the header its NIP-98 proof arrives in and the public
+        URL that proof must sign."""
         if lookup.revalidation is Revalidation.UNAVAILABLE:
             return issuance_unavailable()
         denial = await self._rate_limit_denial(lookup)
         if denial is not None:
             return denial
-        inputs = await _read_assertion_input(request)
+        inputs = await _read_assertion_input(request, proof_header)
         if isinstance(inputs, Response):
             return inputs
         identity = lookup.session.identity
         now = self.sessions.now()
         if lookup.session.expired_at(now):
             return session_expired()
-        denial = self._proof_denial(identity, inputs, now)
+        denial = self._proof_denial(identity, inputs, now, assertions_url)
         if denial is not None:
             return denial
         denial = self._relay_denial(identity, inputs.body)
@@ -471,8 +523,10 @@ class NipFaAdapter:
         logger.warning("nip-fa: assertion refused mpass_id=%s reason=rate_limited", lookup.session.identity.sub)
         return rate_limited(decision.retry_after_seconds)
 
-    def _proof_denial(self, identity: Identity, inputs: _AssertionInput, now: int) -> Response | None:
-        expected = ExpectedRequest(url=self._config.assertions_url, method="POST", body=inputs.raw_body)
+    def _proof_denial(
+        self, identity: Identity, inputs: _AssertionInput, now: int, assertions_url: str
+    ) -> Response | None:
+        expected = ExpectedRequest(url=assertions_url, method="POST", body=inputs.raw_body)
         result = verify_http_auth(inputs.proof, expected, now)
         if isinstance(result, ProofFailure):
             reason = result.value
@@ -491,7 +545,7 @@ class NipFaAdapter:
 
     async def _binding_denial(self, identity: Identity, nostr_pubkey: str) -> Response | None:
         issuance = await self.identity_keys.bind(identity)
-        refusal = _key_refusal(issuance.status)
+        refusal = key_refusal(issuance.status)
         if refusal is not None:
             return refusal
         if issuance.keypair.pubkey_hex == nostr_pubkey:

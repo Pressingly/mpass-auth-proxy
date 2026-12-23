@@ -162,6 +162,14 @@ class SessionService:
         await self._store.put(session_token, session, now)
         return session_token, session
 
+    async def end(self, session_token: str) -> Session | None:
+        """Deletes the session without revalidating it, returning what was
+        stored. Only this token's session ends: the subject's other sessions
+        and its key binding are untouched."""
+        session = await self._store.load(session_token)
+        await self._store.delete(session_token)
+        return session
+
     async def subject_revoked(self, sub: str) -> bool:
         return self._revoked_subjects is not None and await self._revoked_subjects.is_revoked(sub)
 
