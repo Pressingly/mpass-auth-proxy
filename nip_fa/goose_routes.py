@@ -29,6 +29,7 @@ from .responses import (
     denial,
     invalid_request,
     key_refusal,
+    no_content,
     request_too_large,
     session_required,
 )
@@ -54,6 +55,8 @@ class GooseBackend(Protocol):
     ) -> tuple[str, Session] | Response: ...
 
     async def authenticate_token(self, token: str) -> tuple[SessionLookup | None, Response | None]: ...
+
+    async def end_session(self, token: str) -> Session | None: ...
 
     async def identity_key(self, lookup: SessionLookup) -> KeyIssuance: ...
 
@@ -127,6 +130,7 @@ class GooseRoutes:
         router.add_api_route("/v1/auth/login", self.start_login, methods=["GET"])
         router.add_api_route("/v1/auth/login/exchange", self.exchange_code, methods=["POST"])
         router.add_api_route("/v1/auth/me", self.me, methods=["GET"])
+        router.add_api_route("/v1/auth/logout", self.logout, methods=["POST"])
         router.add_api_route("/v1/buzz/nostr-identities/current", self.current_identity, methods=["POST"])
         router.add_api_route(GOOSE_ASSERTIONS_ROUTE, self.issue_assertion, methods=["POST"])
         router.add_api_route("/v1/buzz/nsec-backups/recovery", self.recover_key, methods=["POST"])
@@ -172,6 +176,18 @@ class GooseRoutes:
         if refusal is not None:
             return refusal
         return adapter_json(account_view(lookup.session))
+
+    async def logout(self, request: Request) -> Response:
+        """Ends this credential's session on sign-out. No revalidation and no
+        body: an unknown or already-ended session is the same `204`, so the
+        answer never says whether a credential was live."""
+        credential, refusal = _single_session_credential(request.headers)
+        if refusal is not None:
+            return refusal
+        ended = await self._backend.end_session(credential)
+        if ended is not None:
+            logger.info("goose: session ended on sign-out mpass_id=%s", ended.identity.sub)
+        return no_content()
 
     async def current_identity(self, request: Request) -> Response:
         lookup, refusal = await self._authenticate(request.headers)

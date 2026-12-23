@@ -1,32 +1,40 @@
 {
   "buzz_mobile_repo": "Pressingly/buzz-mobile",
   "buzz_mobile_branch": "foss-main",
-  "buzz_mobile_commit": "adaea8d499cf29b48fb5910ae693c1e44fbab2d9",
+  "buzz_mobile_commit": "cd51c5366aea8db09b983b2730a453ac8d4c58f8",
   "session_header": "X-BB-Session-Credential",
   "proof_header": "Authorization",
   "routes": {
     "login": {
       "method": "GET",
       "path": "/api/goose/v1/auth/login",
-      "source": "lib/shared/hosted/browser_auth.dart:163-174",
+      "source": "lib/shared/hosted/browser_auth.dart:164-175",
       "query": ["type", "product", "returnTo", "state", "code_challenge", "code_challenge_method"],
       "callback_success_params": ["code", "state"],
       "callback_error_params": ["error", "state"],
-      "callback_allowed_params_source": "lib/shared/hosted/browser_auth.dart:210-216"
+      "callback_allowed_params_source": "lib/shared/hosted/browser_auth.dart:211-217"
     },
     "exchange": {
       "method": "POST",
       "path": "/api/goose/v1/auth/login/exchange",
-      "source": "lib/shared/hosted/builderlab_account.dart:290-308",
+      "source": "lib/shared/hosted/builderlab_account.dart:292-310",
       "request_fields": ["code", "code_verifier"],
       "response_fields": ["session_credential", "expires_at"]
     },
     "me": {
       "method": "GET",
       "path": "/api/goose/v1/auth/me",
-      "source": "lib/shared/hosted/builderlab_account.dart:411-428",
+      "source": "lib/shared/hosted/builderlab_account.dart:413-430",
       "response_required_fields": ["subject", "expires_at"],
       "response_optional_fields": ["email", "account_status"]
+    },
+    "logout": {
+      "method": "POST",
+      "path": "/api/goose/v1/auth/logout",
+      "source": "lib/shared/hosted/builderlab_account.dart:599-625",
+      "request_body": null,
+      "follows_redirects": false,
+      "status_ignored": true
     },
     "current_identity": {
       "method": "POST",
@@ -39,7 +47,7 @@
     "assertions": {
       "method": "POST",
       "path": "/api/goose/v1/buzz/identity/assertions",
-      "source": "lib/shared/hosted/builderlab_account.dart:534-548; lib/shared/hosted/hosted_relay_auth.dart:521-537; ios/BuzzPushKit/Sources/BuzzPushKit/BuzzRelayAssertionIssuer.swift:312-343",
+      "source": "lib/shared/hosted/builderlab_account.dart:536-550; lib/shared/hosted/hosted_relay_auth.dart:521-537; ios/BuzzPushKit/Sources/BuzzPushKit/BuzzRelayAssertionIssuer.swift:312-343",
       "request_fields": ["relay_url", "nostr_pubkey"],
       "response_fields": ["assertion", "nostr_pubkey", "expires_at"]
     },
