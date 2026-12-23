@@ -1,6 +1,6 @@
 """Response builders. Every adapter response carries `Cache-Control: no-store`."""
 
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from .identities import KeyIssuanceStatus
 
@@ -9,6 +9,10 @@ NO_STORE = {"Cache-Control": "no-store"}
 
 def adapter_json(body: dict, status_code: int = 200) -> JSONResponse:
     return JSONResponse(content=body, status_code=status_code, headers=NO_STORE)
+
+
+def no_content() -> Response:
+    return Response(status_code=204, headers=NO_STORE)
 
 
 def denial(status_code: int, error: str) -> JSONResponse:

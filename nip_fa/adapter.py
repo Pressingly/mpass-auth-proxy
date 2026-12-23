@@ -441,6 +441,9 @@ class NipFaAdapter:
             return None, session_expired()
         return lookup, None
 
+    async def end_session(self, token: str) -> Session | None:
+        return await self.sessions.end(token)
+
     async def check_session(self, request: Request) -> Response:
         lookup, denial = await self.authenticate(request.headers)
         if denial is not None:

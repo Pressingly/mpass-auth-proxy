@@ -155,7 +155,7 @@ def _idp_unreachable_after_an_hour(monkeypatch, clock):
 class TestContractFixture:
     def test_is_pinned_to_a_buzz_mobile_commit(self):
         assert _CONTRACT["buzz_mobile_repo"] == "Pressingly/buzz-mobile"
-        assert _CONTRACT["buzz_mobile_commit"].startswith("adaea8d499")
+        assert _CONTRACT["buzz_mobile_commit"].startswith("cd51c5366a")
 
     def test_every_contract_route_is_served(self):
         served = {(route.path, method) for route in m.app.routes for method in getattr(route, "methods", ())}
@@ -533,6 +533,85 @@ class TestMe:
         assert response.json() == {"error": "session_expired"}
         assert session_key(credential) not in redis_store.values
 
+
+def _logout(headers):
+    return client.post(_path("logout"), headers=headers)
+
+
+class TestLogout:
+    def test_ends_the_session_so_the_credential_stops_working(self, redis_store, clock):
+        credential = _signed_in()
+
+        response = _logout(_credential(credential))
+
+        assert response.status_code == 204
+        assert response.content == b""
+        assert response.headers["cache-control"] == "no-store"
+        assert session_key(credential) not in redis_store.values
+        assert _me(credential).json() == {"error": "session_required"}
+
+    def test_the_credential_also_stops_working_on_nip_fa(self, redis_store, clock):
+        credential = _signed_in()
+        _logout(_credential(credential))
+
+        response = client.get("/nip-fa/v1/session", headers={"Authorization": f"Bearer {credential}"})
+
+        assert response.status_code == 401
+
+    def test_only_that_session_ends(self, redis_store, clock):
+        signed_out, other_device = _signed_in(), _signed_in()
+
+        _logout(_credential(signed_out))
+
+        assert _me(other_device).status_code == 200
+        assert subject_mark_key(_MPASS_ID) not in redis_store.values
+
+    def test_signing_out_twice_is_the_same_answer(self, redis_store, clock):
+        credential = _signed_in()
+        assert _logout(_credential(credential)).status_code == 204
+        assert _logout(_credential(credential)).status_code == 204
+
+    def test_an_unknown_credential_is_not_told_apart(self, redis_store, clock):
+        assert _logout(_credential("unknown-credential")).status_code == 204
+
+    def test_a_session_due_for_revalidation_ends_without_an_idp_call(self, redis_store, clock, monkeypatch):
+        credential = _signed_in()
+        monkeypatch.setattr(httpx.AsyncClient, "post", _raises(AssertionError("IdP called on logout")))
+        clock.now += REVALIDATION_INTERVAL_SECONDS
+
+        assert _logout(_credential(credential)).status_code == 204
+        assert session_key(credential) not in redis_store.values
+
+    def test_logs_the_mpass_id_never_the_credential(self, redis_store, clock, caplog):
+        credential = _signed_in()
+        caplog.set_level("INFO", logger="nip_fa.goose_routes")
+
+        _logout(_credential(credential))
+
+        assert f"mpass_id={_MPASS_ID}" in caplog.text
+        assert credential not in caplog.text
+
+    @pytest.mark.parametrize("headers", [{}, {"X-BB-Session-Credential": ""}])
+    def test_refuses_without_a_credential(self, redis_store, clock, headers):
+        response = _logout(headers)
+        assert response.status_code == 401
+        assert response.json() == {"error": "session_required"}
+
+    def test_a_repeated_credential_header_is_refused_and_ends_nothing(self, redis_store, clock):
+        credential = _signed_in()
+
+        response = _logout([("X-BB-Session-Credential", credential), ("X-BB-Session-Credential", credential)])
+
+        assert response.status_code == 400
+        assert _me(credential).status_code == 200
+
+    def test_a_bearer_token_is_not_a_session_credential_here(self, redis_store, clock):
+        credential = _signed_in()
+
+        response = _logout({"Authorization": f"Bearer {credential}"})
+
+        assert response.status_code == 401
+        assert _me(credential).status_code == 200
 
 def _raises(error):
     async def raise_it(*args, **kwargs):

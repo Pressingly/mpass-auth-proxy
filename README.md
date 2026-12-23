@@ -34,6 +34,7 @@ FastAPI + uvicorn, Redis/Valkey for short-lived bridge state.
 | `GET`  | `/api/goose/v1/auth/login` | Buzz mobile compat login (only when `BUZZ_MOBILE_COMPAT_ENABLED`): validates `returnTo` against `BUZZ_MOBILE_CALLBACK_URI` exactly, the `state` and the S256 PKCE challenge, then joins the same Moneta login as `/nip-fa`. See `docs/api-goose-compat.md` for every `/api/goose` route |
 | `POST` | `/api/goose/v1/auth/login/exchange` | Buzz mobile compat code exchange: `{code, code_verifier}` for `{session_credential, expires_at}`, the same adapter session `/nip-fa` issues |
 | `GET`  | `/api/goose/v1/auth/me` | Buzz mobile compat session check (`X-BB-Session-Credential`): `{subject, expires_at, email?}` |
+| `POST` | `/api/goose/v1/auth/logout` | Buzz mobile compat sign-out (`X-BB-Session-Credential`): ends only that session, `204` also for an unknown or ended one |
 | `POST` | `/api/goose/v1/buzz/nostr-identities/current` | Buzz mobile compat: the session's bound public key `{identity: {pubkey_hex}}` |
 | `POST` | `/api/goose/v1/buzz/identity/assertions` | Buzz mobile compat relay assertion (`X-BB-Session-Credential` + NIP-98 proof in `Authorization`) |
 | `POST` | `/api/goose/v1/buzz/nsec-backups/recovery` | Buzz mobile compat key recovery: the platform-held key, same gates as `/nip-fa/v1/identity/key` |
